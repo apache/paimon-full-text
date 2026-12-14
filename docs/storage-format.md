@@ -42,5 +42,9 @@ so segment file bytes are fetched by positional reads only when Tantivy asks for
 the corresponding byte range. Readers reject headers larger than 16 MiB before
 allocating the header buffer.
 
-The body stores Tantivy segment files directly. Readers reject index files whose
-recorded `metadata.tantivy_version` does not match the linked Tantivy runtime.
+The body stores Tantivy segment files directly using Tantivy's `quickwit`
+SSTable term dictionary so term lookups fetch only the sparse block index and
+the required term blocks on demand instead of reading the entire `.term` file.
+Readers reject index files whose recorded `metadata.tantivy_version` (which
+includes the runtime Tantivy version and term dictionary format) does not match
+the linked runtime.

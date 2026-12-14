@@ -44,6 +44,7 @@ find-msvc-tools@0.1.9	X					X
 fnv@1.0.7	X					X					
 foldhash@0.2.0										X	
 fs4@0.13.1	X					X					
+futures-channel@0.3.32	X					X					
 futures-core@0.3.32	X					X					
 futures-macro@0.3.32	X					X					
 futures-task@0.3.32	X					X					

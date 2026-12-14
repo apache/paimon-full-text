@@ -181,7 +181,7 @@ impl FullTextIndexWriter {
             metadata: FullTextIndexMetadata {
                 config: self.config.clone(),
                 document_count: self.document_count,
-                tantivy_version: tantivy::version().to_string(),
+                tantivy_version: runtime_tantivy_version(),
             },
             files: entries,
         };
@@ -314,8 +314,12 @@ impl<R: SeekRead> SeekRead for MeteredSeekRead<R> {
     }
 }
 
+fn runtime_tantivy_version() -> String {
+    format!("{}, term_dict sstable", tantivy::version())
+}
+
 fn validate_tantivy_version(metadata: &FullTextIndexMetadata) -> Result<()> {
-    let runtime_version = tantivy::version().to_string();
+    let runtime_version = runtime_tantivy_version();
     if metadata.tantivy_version != runtime_version {
         return Err(FtIndexError::InvalidStorage(format!(
             "unsupported Tantivy index version {}, runtime uses {}",

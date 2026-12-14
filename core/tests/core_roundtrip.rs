@@ -438,6 +438,87 @@ fn reader_rejects_mismatched_tantivy_version() {
         .contains("unsupported Tantivy index version 0.0.0"));
 }
 
+#[test]
+fn reader_rejects_legacy_fst_tantivy_version() {
+    let legacy_version = tantivy::version().to_string();
+    let mut bytes = Vec::new();
+    let header = IndexHeader {
+        metadata: FullTextIndexMetadata {
+            config: FullTextIndexConfig::new(),
+            document_count: 0,
+            tantivy_version: legacy_version.clone(),
+        },
+        files: vec![ArchiveFileEntry {
+            name: "meta.json".to_string(),
+            offset: 0,
+            length: 0,
+        }],
+    };
+    write_envelope(
+        &mut PosWriter::new(&mut bytes),
+        &header,
+        &[("meta.json".to_string(), Vec::new())],
+    )
+    .expect("write envelope");
+
+    let err = match FullTextIndexReader::open(SliceReader::new(bytes)) {
+        Ok(_) => panic!("legacy FST Tantivy version should fail"),
+        Err(err) => err,
+    };
+
+    let message = err.to_string();
+    assert!(message.contains(&format!(
+        "unsupported Tantivy index version {legacy_version}"
+    )));
+    assert!(message.contains("term_dict sstable"));
+}
+
+#[test]
+fn sstable_term_dictionary_avoids_reading_entire_term_file() -> anyhow::Result<()> {
+    let mut writer = FullTextIndexWriter::new(FullTextIndexConfig::new().with_positions(false))?;
+    // Emit ~80k distinct random-looking tokens so the SSTable `.term` file spans many blocks.
+    for row_id in 0..8_000i64 {
+        let mut text = String::with_capacity(200);
+        for slot in 0..10 {
+            let token_id = (row_id as u64) * 10 + slot;
+            let hash = token_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (token_id >> 13);
+            text.push_str(&format!("k{hash:016x} "));
+        }
+        writer.add_document(row_id, text)?;
+    }
+    let mut bytes = Vec::new();
+    writer.write(&mut PosWriter::new(&mut bytes))?;
+
+    let (header, _) = read_header(&SliceReader::new(bytes.clone()))?;
+    let total_term_bytes: u64 = header
+        .files
+        .iter()
+        .filter(|entry| entry.name.ends_with(".term"))
+        .map(|entry| entry.length)
+        .sum();
+    assert!(
+        total_term_bytes > 512 * 1024,
+        "expected .term files > 512 KiB to exercise multi-block SSTable reads, got {total_term_bytes}"
+    );
+
+    let reader = FullTextIndexReader::open(SliceReader::new(bytes))?;
+    let target_token_id: u64 = 2042 * 10 + 3;
+    let target_hash = target_token_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (target_token_id >> 13);
+    let query = match_query(&format!("k{target_hash:016x}"), "text");
+
+    let result = reader.search(&query, 10)?;
+    assert_eq!(result.row_ids, vec![2042]);
+
+    let metrics = reader.read_metrics();
+    assert!(
+        metrics.pread_bytes < total_term_bytes / 2,
+        "expected SSTable lookup to read far less than the full .term file: pread_bytes={}, total_term_bytes={}",
+        metrics.pread_bytes,
+        total_term_bytes
+    );
+    Ok(())
+}
+
 fn decode_hex(hex: &str) -> anyhow::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut high = None;
