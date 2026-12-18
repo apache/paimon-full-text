@@ -17,9 +17,8 @@
 
 //! Options that tune how a writer builds an index.
 //!
-//! They only affect the resources used while building. They never change tokenization or the
-//! archive format, and they are not persisted in the index metadata. They are passed together
-//! with the other writer options, with the same optional `fulltext.` prefix:
+//! These options leave tokenization and the archive format unchanged. They are omitted from
+//! index metadata and accept the same optional `fulltext.` prefix as other writer options.
 //!
 //! | Option                     | Default    | Meaning                                         |
 //! |----------------------------|------------|-------------------------------------------------|
@@ -28,9 +27,8 @@
 //!
 //! Sizes are bytes with an optional `k`/`kb`, `m`/`mb` or `g`/`gb` suffix (powers of 1024).
 //!
-//! Each thread indexes into its own segment and flushes it when its share of the budget is full,
-//! so more threads build faster and produce more segments. Document order within the archive is
-//! not affected: results are identified by row id.
+//! Each thread indexes into its own segment and flushes it when its share of the budget is full.
+//! Parallel indexing can change segment layout and the order of equal-scoring results.
 
 use crate::config::normalize_option_key;
 use crate::error::{FtIndexError, Result};
@@ -61,17 +59,29 @@ impl Default for IndexBuildConfig {
 }
 
 impl IndexBuildConfig {
-    /// Parses the `build.*` options; other keys are ignored.
+    /// Parses `build.*` options. Aliases of the same option must agree after parsing.
     pub fn from_options(options: &HashMap<String, String>) -> Result<Self> {
-        let mut config = Self::default();
+        let mut writer_threads = None;
+        let mut writer_memory_bytes = None;
         for (raw_key, value) in options {
             let key = normalize_option_key(raw_key);
-            match key.as_str() {
-                WRITER_THREADS => config.writer_threads = parse_count(&key, value)?,
-                WRITER_MEMORY_SIZE => config.writer_memory_bytes = parse_size(&key, value)?,
-                _ => {}
+            let (slot, parsed) = match key.as_str() {
+                WRITER_THREADS => (&mut writer_threads, parse_count(&key, value)?),
+                WRITER_MEMORY_SIZE => (&mut writer_memory_bytes, parse_size(&key, value)?),
+                _ => continue,
+            };
+            if slot.replace(parsed).is_some_and(|old| old != parsed) {
+                return Err(FtIndexError::InvalidOption {
+                    key,
+                    message: "conflicting values for aliases of the same option".to_string(),
+                });
             }
         }
+        let defaults = Self::default();
+        let config = Self {
+            writer_threads: writer_threads.unwrap_or(defaults.writer_threads),
+            writer_memory_bytes: writer_memory_bytes.unwrap_or(defaults.writer_memory_bytes),
+        };
         config.validate()?;
         Ok(config)
     }
@@ -158,6 +168,38 @@ mod tests {
                 writer_memory_bytes: 1 << 30,
             }
         );
+    }
+
+    #[test]
+    fn accepts_equivalent_build_aliases() {
+        let config = parse(&[
+            (WRITER_THREADS, "2"),
+            ("fulltext.build.writer_threads", "02"),
+            (WRITER_MEMORY_SIZE, "64mb"),
+            ("tantivy.build.writer_memory_size", "67108864"),
+        ])
+        .unwrap();
+        assert_eq!(config.writer_threads, 2);
+        assert_eq!(config.writer_memory_bytes, 64 << 20);
+    }
+
+    #[test]
+    fn rejects_conflicting_build_aliases() {
+        for (key, value, alias, other) in [
+            (WRITER_THREADS, "1", "fulltext.build.writer_threads", "2"),
+            (
+                WRITER_MEMORY_SIZE,
+                "64mb",
+                "tantivy.build.writer_memory_size",
+                "128mb",
+            ),
+        ] {
+            let err = parse(&[(key, value), (alias, other)]).unwrap_err();
+            assert!(matches!(
+                err,
+                FtIndexError::InvalidOption { key: k, message } if k == key && message.contains("conflict")
+            ));
+        }
     }
 
     #[test]
