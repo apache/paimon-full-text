@@ -31,11 +31,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tantivy::collector::{FilterCollector, TopDocs};
-use tantivy::index::SegmentId;
-use tantivy::postings::TermInfo;
 use tantivy::query::{
-    BooleanQuery, BoostQuery, ConstScorer, EmptyQuery, EmptyScorer, EnableScoring, Explanation,
-    Occur, Query, QueryParser, Scorer, TermQuery, Weight,
+    BooleanQuery, BoostQuery, ConstScorer, EmptyQuery, EnableScoring, Explanation, Occur, Query,
+    QueryParser, Scorer, TermQuery, Weight,
 };
 use tantivy::schema::{IndexRecordOption, NumericOptions, Schema, TextFieldIndexing, TextOptions};
 use tantivy::tokenizer::{
@@ -1068,10 +1066,7 @@ impl fmt::Debug for CappedFuzzyTermQuery {
 }
 
 impl Query for CappedFuzzyTermQuery {
-    fn weight(&self, enable_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        let searcher = enable_scoring.searcher().ok_or_else(|| {
-            tantivy::TantivyError::InvalidArgument("fuzzy expansion requires a searcher".into())
-        })?;
+    fn weight(&self, _enable_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
         let term_value = self.term.value();
         let term_text = term_value.as_str().ok_or_else(|| {
             tantivy::TantivyError::InvalidArgument("fuzzy query requires a string term".to_string())
@@ -1081,40 +1076,11 @@ impl Query for CappedFuzzyTermQuery {
             builder.build_dfa(term_text),
             self.prefix.as_bytes().to_vec(),
         );
-        let field = self.term.field();
-        let indexes = searcher
-            .segment_readers()
-            .iter()
-            .map(|reader| reader.inverted_index(field))
-            .collect::<tantivy::Result<Vec<_>>>()?;
-        let mut streams = Vec::new();
-        for (reader, index) in searcher.segment_readers().iter().zip(&indexes) {
-            let mut stream = index.terms().search(&automaton).into_stream()?;
-            if stream.advance() {
-                streams.push((reader.segment_id(), stream));
-            }
-        }
-
-        // Merge the sorted dictionaries in the same order as a single segment. Each
-        // distinct term consumes one expansion, including all its segment-local postings.
-        let mut terms = HashMap::<SegmentId, Vec<TermInfo>>::new();
-        for i in 0..self.max_expansions {
-            let Some(next) = streams.iter().map(|(_, stream)| stream.key()).min() else {
-                break;
-            };
-            let key = next.to_vec();
-            streams.retain_mut(|(segment, stream)| {
-                if stream.key() != key {
-                    return true;
-                }
-                terms
-                    .entry(*segment)
-                    .or_default()
-                    .push(stream.value().clone());
-                i + 1 < self.max_expansions && stream.advance()
-            });
-        }
-        Ok(Box::new(CappedFuzzyWeight { field, terms }))
+        Ok(Box::new(CappedAutomatonWeight {
+            field: self.term.field(),
+            automaton,
+            max_expansions: self.max_expansions,
+        }))
     }
 
     fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
@@ -1122,19 +1088,26 @@ impl Query for CappedFuzzyTermQuery {
     }
 }
 
-struct CappedFuzzyWeight {
+struct CappedAutomatonWeight<A> {
     field: tantivy::schema::Field,
-    terms: HashMap<SegmentId, Vec<TermInfo>>,
+    automaton: A,
+    max_expansions: usize,
 }
 
-impl Weight for CappedFuzzyWeight {
+impl<A> Weight for CappedAutomatonWeight<A>
+where
+    A: Automaton + Send + Sync + 'static,
+    A::State: Clone,
+{
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
-        let Some(terms) = self.terms.get(&reader.segment_id()) else {
-            return Ok(Box::new(EmptyScorer));
-        };
         let inverted_index = reader.inverted_index(self.field)?;
+        let term_dict = inverted_index.terms();
+        let mut term_stream = term_dict.search(&self.automaton).into_stream()?;
         let mut docs = Vec::new();
-        for term_info in terms {
+        let mut expansions = 0usize;
+        while expansions < self.max_expansions && term_stream.advance() {
+            expansions += 1;
+            let term_info = term_stream.value();
             let mut block_segment_postings = inverted_index
                 .read_block_postings_from_terminfo(term_info, IndexRecordOption::Basic)?;
             loop {
@@ -1153,7 +1126,7 @@ impl Weight for CappedFuzzyWeight {
 
     fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
         let mut scorer = self.scorer(reader, 1.0)?;
-        if matches_doc(scorer.as_mut(), doc) {
+        if scorer.seek(doc) == doc {
             Ok(Explanation::new("CappedAutomatonScorer", 1.0))
         } else {
             Err(tantivy::TantivyError::InvalidArgument(
@@ -1255,39 +1228,6 @@ impl Automaton for PrefixedDfaAutomaton {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::{PosWriter, SliceReader};
-
-    #[test]
-    fn fuzzy_expansions_count_distinct_terms_across_segments() -> Result<()> {
-        let mut config = FullTextIndexConfig::new();
-        config.build.writer_threads = 2;
-        let mut writer = FullTextIndexWriter::new(config)?;
-        writer.add_document(1, "abc")?;
-        writer.add_document(2, "aac")?;
-        // Force a segment boundary regardless of how the workers split the documents.
-        writer.state.as_mut().unwrap().index_writer.commit()?;
-        writer.add_document(3, "aac")?;
-        writer.add_document(4, "acc")?;
-        writer.add_document(5, "bbc")?;
-        let mut output = PosWriter::new(Vec::new());
-        writer.write(&mut output)?;
-        let reader = FullTextIndexReader::open(SliceReader::new(output.into_inner()))?;
-        assert!(reader.searcher()?.segment_readers().len() >= 2);
-
-        let search = |cap: usize| -> Result<Vec<i64>> {
-            let query = serde_json::json!({
-                "match": {"query": "abc", "fuzziness": 1, "max_expansions": cap}
-            });
-            let mut ids = reader.search(query.to_string(), 10)?.row_ids;
-            ids.sort_unstable();
-            Ok(ids)
-        };
-        // Both occurrences of "aac" consume a single expansion, followed by "abc".
-        assert_eq!(search(1)?, vec![2, 3]);
-        assert_eq!(search(2)?, vec![1, 2, 3]);
-        assert_eq!(search(50)?, vec![1, 2, 3, 4, 5]);
-        Ok(())
-    }
 
     #[test]
     fn added_documents_are_not_retained_as_source_strings() -> Result<()> {

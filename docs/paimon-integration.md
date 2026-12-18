@@ -78,9 +78,7 @@ lower-case, stemming, stop-word, ASCII-folding, and position options.
 
 Query JSON supports `match`, `multi_match`, `match_phrase`, `boolean`, and
 boost-demotion queries. `match` accepts `fuzziness`, `max_expansions`, and
-`prefix_length`. Use `fuzziness: "auto"` for automatic edit distance.
-For each query token and field, `max_expansions` limits the number of distinct
-matching terms across all segments. Terms are selected in lexicographic order.
-If `match.column` is omitted, the native reader searches every text field
+`prefix_length`; use `fuzziness: "auto"` for automatic edit distance. If
+`match.column` is omitted, the native reader searches every text field
 configured in the index, so Paimon can derive native text fields from its
 extra-fields mechanism without adding a user-facing `multi_match` requirement.
