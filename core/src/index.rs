@@ -16,7 +16,6 @@
 // under the License.
 
 use crate::archive_directory::ArchiveDirectory;
-use crate::build::IndexBuildConfig;
 use crate::config::{FullTextIndexConfig, FullTextIndexMetadata};
 use crate::error::{FtIndexError, Result};
 use crate::io::{FullTextReadMetrics, ReadMetrics, ReadRequest, SeekRead, SeekWrite};
@@ -74,31 +73,8 @@ pub struct FullTextDocument {
 }
 
 impl FullTextIndexWriter {
-    /// Creates a writer with one indexing thread and a 50,000,000-byte memory budget.
     pub fn new(config: FullTextIndexConfig) -> Result<Self> {
-        Self::with_build_config(config, IndexBuildConfig::default())
-    }
-
-    /// Creates a writer with explicit build resources. Only `config` is stored in the index.
-    ///
-    /// ```
-    /// use paimon_ftindex_core::{FullTextIndexConfig, FullTextIndexWriter, IndexBuildConfig};
-    /// use std::collections::HashMap;
-    ///
-    /// let options = HashMap::from([
-    ///     ("text-field".into(), "body".into()),
-    ///     ("build.writer-threads".into(), "2".into()),
-    ///     ("build.writer-memory-size".into(), "64mb".into()),
-    /// ]);
-    /// let config = FullTextIndexConfig::from_options(&options)?;
-    /// let build = IndexBuildConfig::from_options(&options)?;
-    /// let mut writer = FullTextIndexWriter::with_build_config(config, build)?;
-    /// writer.add_document(1, "Apache Paimon")?;
-    /// # Ok::<(), paimon_ftindex_core::FtIndexError>(())
-    /// ```
-    pub fn with_build_config(config: FullTextIndexConfig, build: IndexBuildConfig) -> Result<Self> {
         config.validate()?;
-        build.validate()?;
         let temp_dir = TempDir::new()?;
         let schema = build_schema(&config);
         let mut index = Index::create_in_dir(temp_dir.path(), schema.clone())?;
@@ -107,8 +83,10 @@ impl FullTextIndexWriter {
             .get_field(&config.row_id_field)
             .map_err(|_| FtIndexError::InvalidStorage("missing row_id field".to_string()))?;
         let text_fields = text_field_map(&schema, &config)?;
-        let index_writer =
-            index.writer_with_num_threads(build.writer_threads, build.writer_memory_bytes)?;
+        let index_writer = index.writer_with_num_threads(
+            config.build.writer_threads,
+            config.build.writer_memory_bytes,
+        )?;
         Ok(Self {
             config,
             state: Some(FullTextIndexWriterState {

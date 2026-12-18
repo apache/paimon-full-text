@@ -17,7 +17,6 @@
 
 #![allow(clippy::missing_safety_doc)]
 
-use paimon_ftindex_core::build::IndexBuildConfig;
 use paimon_ftindex_core::io::{ReadRequest, SeekRead, SeekWrite};
 use paimon_ftindex_core::{
     FullTextIndexConfig, FullTextIndexReader, FullTextIndexWriter, FullTextReadMetrics,
@@ -224,9 +223,7 @@ pub unsafe extern "C" fn paimon_ftindex_writer_open(
     ffi_ptr(|| {
         let options = options_from_raw(keys, values, len)?;
         let config = FullTextIndexConfig::from_options(&options).map_err(|e| e.to_string())?;
-        let build = IndexBuildConfig::from_options(&options).map_err(|e| e.to_string())?;
-        let writer =
-            FullTextIndexWriter::with_build_config(config, build).map_err(|e| e.to_string())?;
+        let writer = FullTextIndexWriter::new(config).map_err(|e| e.to_string())?;
         Ok(Box::into_raw(Box::new(PaimonFtindexWriterHandle {
             inner: writer,
         })))
