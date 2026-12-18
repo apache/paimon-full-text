@@ -33,7 +33,7 @@ levenshtein_automata = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
 roaring = "0.11"
-tantivy = "0.26"
+tantivy = { version = "0.26", features = ["quickwit"] }
 tantivy-common = "0.11"
 tantivy-fst = "0.5"
 tantivy-jieba = "0.20"
