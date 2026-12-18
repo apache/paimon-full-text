@@ -40,6 +40,8 @@ import static org.junit.Assume.assumeTrue;
 
 public class FullTextNativeRoundTripTest {
 
+    private static final int NO_GC_OBSERVED = -1;
+
     @Test
     public void testJavaNativeRoundTrip() throws Exception {
         assumeTrue(
@@ -188,7 +190,7 @@ public class FullTextNativeRoundTripTest {
         // otherwise a single write or search pins every byte it transfers on the Java heap.
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         List<WeakReference<byte[]>> written = new ArrayList<>();
-        AtomicInteger writtenStillReachable = new AtomicInteger();
+        AtomicInteger writtenStillReachable = new AtomicInteger(NO_GC_OBSERVED);
         Map<String, String> options = new LinkedHashMap<>();
         options.put("build.writer-threads", "2");
         options.put("build.writer-memory-size", "40mb");
@@ -211,11 +213,12 @@ public class FullTextNativeRoundTripTest {
                     });
         }
         assertTrue("expected more than 20 write callbacks", written.size() > 20);
+        assumeTrue("No GC observed during write", writtenStillReachable.get() != NO_GC_OBSERVED);
         assertEquals(0, writtenStillReachable.get());
 
         byte[] indexBytes = output.toByteArray();
         List<WeakReference<byte[]>> read = new ArrayList<>();
-        AtomicInteger maxReadStillReachable = new AtomicInteger();
+        AtomicInteger maxReadStillReachable = new AtomicInteger(NO_GC_OBSERVED);
         FullTextIndexInput input =
                 (position, buffer, offset, length) -> {
                     if (read.size() % 8 == 7) {
@@ -227,19 +230,28 @@ public class FullTextNativeRoundTripTest {
                 };
         try (FullTextIndexReader reader = new FullTextIndexReader(input)) {
             read.clear();
+            maxReadStillReachable.set(NO_GC_OBSERVED);
             FullTextSearchResult result =
                     reader.search(matchQuery("term1 term2 term3 term4 term5 term6", "text"), 10);
             assertTrue(result.size() > 0);
             assertTrue("expected at least 8 reads in one search", read.size() >= 8);
+            assumeTrue(
+                    "No GC observed during search",
+                    maxReadStillReachable.get() != NO_GC_OBSERVED);
             assertEquals(0, maxReadStillReachable.get());
         }
     }
 
     private static int countReachableAfterGc(List<WeakReference<byte[]>> references) {
-        int reachable = references.size();
-        for (int attempt = 0; attempt < 20 && reachable > 0; attempt++) {
+        // Explicit GC can be disabled. Only evaluate the buffers after an independent
+        // weak reference has cleared, and keep JUnit assumptions outside the JNI callback.
+        WeakReference<Object> control = new WeakReference<>(new Object());
+        int reachable = NO_GC_OBSERVED;
+        for (int attempt = 0; attempt < 20 && reachable != 0; attempt++) {
             System.gc();
-            System.runFinalization();
+            if (control.get() != null) {
+                continue;
+            }
             reachable = 0;
             for (WeakReference<byte[]> reference : references) {
                 if (reference.get() != null) {
