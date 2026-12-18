@@ -1228,6 +1228,7 @@ impl Automaton for PrefixedDfaAutomaton {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io::{PosWriter, SliceReader};
 
     #[test]
     fn added_documents_are_not_retained_as_source_strings() -> Result<()> {
@@ -1247,6 +1248,24 @@ mod tests {
         } = writer;
         assert!(state.is_some());
         assert_eq!(document_count, 10_000);
+        Ok(())
+    }
+
+    #[test]
+    fn fuzzy_expansion_limit_applies_per_segment() -> Result<()> {
+        let mut writer = FullTextIndexWriter::new(FullTextIndexConfig::new())?;
+        writer.add_document(1, "aac")?;
+        writer.state.as_mut().unwrap().index_writer.commit()?;
+        writer.add_document(2, "abc")?;
+        let mut output = PosWriter::new(Vec::new());
+        writer.write(&mut output)?;
+        let reader = FullTextIndexReader::open(SliceReader::new(output.into_inner()))?;
+
+        // A lexicographically earlier term in another segment must not hide the exact match.
+        let query = r#"{"match":{"query":"abc","fuzziness":1,"max_expansions":1}}"#;
+        let mut ids = reader.search(query, 10)?.row_ids;
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 2]);
         Ok(())
     }
 }
