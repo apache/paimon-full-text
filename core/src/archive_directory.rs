@@ -21,7 +21,7 @@ use crate::storage::ArchiveFileEntry;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io;
-use std::ops::Range;
+use std::ops::{Deref, Range};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use tantivy::directory::error::{DeleteError, LockError, OpenReadError, OpenWriteError};
@@ -29,7 +29,7 @@ use tantivy::directory::WritePtr;
 use tantivy::directory::{
     Directory, DirectoryLock, FileHandle, Lock, OwnedBytes, WatchCallback, WatchHandle, META_LOCK,
 };
-use tantivy_common::HasLen;
+use tantivy_common::{HasLen, StableDeref};
 
 const READ_CACHE_BLOCK_BYTES: usize = 64 * 1024;
 const READ_CACHE_MAX_BLOCKS: usize = 256;
@@ -252,7 +252,7 @@ impl<R: SeekRead + 'static> ArchiveFileHandle<R> {
         } else {
             self.cache.record_miss();
             let block_len = block_end - block_start;
-            let block = self.read_direct(pos, vec![0u8; block_len])?;
+            let block = OwnedBytes::new(self.read_direct(pos, block_len)?);
             self.cache.insert(pos, block)?
         };
         let start = range.start - block_start;
@@ -267,27 +267,41 @@ impl<R: SeekRead + 'static> ArchiveFileHandle<R> {
     /// until the segment is scored, so without sharing a frequent repeated token costs its whole
     /// position list in I/O and memory for every occurrence.
     ///
-    /// Only a weak reference is kept here: the bytes are freed as soon as Tantivy drops them, so
-    /// this never holds memory that is not in use.
+    /// Keep the payload in a separate allocation. An expired Weak still holds the Arc
+    /// allocation until the next sweep, but dropping the last Vec owner frees the bytes.
     fn read_shared(&self, pos: u64, len: usize) -> io::Result<OwnedBytes> {
         let key = (pos, len);
-        if let Some(data) = self.cache.get_shared(key)? {
-            return Ok(OwnedBytes::new(data));
-        }
-        // Allocated as `Arc<[u8]>` up front so that sharing it needs no copy.
-        let mut data: Arc<[u8]> = std::iter::repeat_n(0u8, len).collect();
-        let buf = Arc::get_mut(&mut data).expect("newly created buffer is not shared");
-        self.input.pread(&mut [ReadRequest::new(pos, buf)])?;
-        self.cache.insert_shared(key, &data)?;
-        Ok(OwnedBytes::new(data))
+        let data = if let Some(data) = self.cache.get_shared(key)? {
+            data
+        } else {
+            self.cache.record_miss();
+            let data = Arc::new(self.read_direct(pos, len)?);
+            self.cache.insert_shared(key, &data)?;
+            data
+        };
+        Ok(OwnedBytes::new(SharedBytes(data)))
     }
 
-    fn read_direct(&self, pos: u64, mut data: Vec<u8>) -> io::Result<OwnedBytes> {
-        let mut request = [ReadRequest::new(pos, data.as_mut_slice())];
-        self.input.pread(&mut request)?;
-        Ok(OwnedBytes::new(data))
+    fn read_direct(&self, pos: u64, len: usize) -> io::Result<Vec<u8>> {
+        let mut data = vec![0u8; len];
+        self.input.pread(&mut [ReadRequest::new(pos, &mut data)])?;
+        Ok(data)
     }
 }
+
+struct SharedBytes(Arc<Vec<u8>>);
+
+impl Deref for SharedBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+// SAFETY: The Vec is immutable while shared. Moving the Arc leaves its buffer at the
+// same address, and SharedBytes holds a strong reference for the entire borrow.
+unsafe impl StableDeref for SharedBytes {}
 
 struct ArchiveReadCache {
     inner: Mutex<ArchiveReadCacheInner>,
@@ -299,7 +313,7 @@ struct ArchiveReadCacheInner {
     blocks: HashMap<u64, OwnedBytes>,
     order: VecDeque<u64>,
     /// Large reads currently held by Tantivy, by archive position and length.
-    shared: HashMap<(u64, usize), Weak<[u8]>>,
+    shared: HashMap<(u64, usize), Weak<Vec<u8>>>,
 }
 
 impl ArchiveReadCache {
@@ -322,7 +336,7 @@ impl ArchiveReadCache {
         Ok(block)
     }
 
-    fn get_shared(&self, key: (u64, usize)) -> io::Result<Option<Arc<[u8]>>> {
+    fn get_shared(&self, key: (u64, usize)) -> io::Result<Option<Arc<Vec<u8>>>> {
         let mut inner = self
             .inner
             .lock()
@@ -336,7 +350,7 @@ impl ArchiveReadCache {
         Ok(data)
     }
 
-    fn insert_shared(&self, key: (u64, usize), data: &Arc<[u8]>) -> io::Result<()> {
+    fn insert_shared(&self, key: (u64, usize), data: &Arc<Vec<u8>>) -> io::Result<()> {
         let mut inner = self
             .inner
             .lock()
@@ -563,6 +577,37 @@ mod tests {
         assert_eq!(metrics.cache_misses, 1);
         assert_eq!(metrics.cached_blocks, 1);
     }
+
+    #[test]
+    fn expired_shared_read_does_not_retain_the_payload() {
+        let len = READ_CACHE_BLOCK_BYTES * 4;
+        let directory = ArchiveDirectory::new(
+            Arc::new(SyncCountingReader::default()),
+            0,
+            &[ArchiveFileEntry {
+                name: "segment.pos".to_string(),
+                offset: 0,
+                length: len as u64,
+            }],
+        )
+        .unwrap();
+        let file = directory.open_read(Path::new("segment.pos")).unwrap();
+        let bytes = file.read_bytes().unwrap();
+        let entry = directory.cache.inner.lock().unwrap().shared[&(0, len)].clone();
+        // A weak pointer keeps the Arc allocation alive even after upgrade() starts failing.
+        // Check that allocation excludes the payload, then drop the last slice.
+        let retained_size = std::mem::size_of_val(&*entry.upgrade().unwrap());
+        let slice = bytes.slice(1..2);
+        drop(bytes);
+        assert!(entry.upgrade().is_some());
+        drop(slice);
+        assert!(entry.upgrade().is_none());
+        assert!(
+            retained_size < len,
+            "cache still holds {retained_size} bytes"
+        );
+    }
+
     #[test]
     fn archive_directory_shares_large_reads_while_they_are_alive() {
         let len = READ_CACHE_BLOCK_BYTES * 4;
@@ -612,5 +657,8 @@ mod tests {
         let again = file.read_bytes_slice(range.clone()).expect("again");
         assert_eq!(again.as_slice(), &data[range]);
         assert_eq!(reads(), 3);
+        let metrics = metrics.snapshot();
+        assert_eq!(metrics.cache_hits, 2);
+        assert_eq!(metrics.cache_misses, 3);
     }
 }
