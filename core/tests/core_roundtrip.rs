@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use paimon_ftindex_core::build::IndexBuildConfig;
 use paimon_ftindex_core::io::{PosWriter, ReadRequest, SeekRead, SeekWrite, SliceReader};
 use paimon_ftindex_core::storage::{read_header, write_envelope, ArchiveFileEntry, IndexHeader};
 use paimon_ftindex_core::{
@@ -996,19 +997,49 @@ fn boolean_query_rejects_only_must_not() -> anyhow::Result<()> {
 }
 
 #[test]
+fn index_config_supports_three_field_literals_and_patterns() -> anyhow::Result<()> {
+    // Exercise the original public API from outside the crate, including exhaustive matching.
+    let config = FullTextIndexConfig {
+        row_id_field: "id".to_string(),
+        text_fields: vec!["body".to_string()],
+        tokenizer: TokenizerConfig::default(),
+    };
+    let bytes = build_index_with_config(config)?;
+    let reader = FullTextIndexReader::open(SliceReader::new(bytes))?;
+    let FullTextIndexConfig {
+        row_id_field,
+        text_fields,
+        tokenizer,
+    } = &reader.metadata().config;
+    assert_eq!(row_id_field, "id");
+    assert_eq!(text_fields, &["body"]);
+    assert_eq!(tokenizer, &TokenizerConfig::default());
+    let result = reader.search(match_query("rust", "body"), 1)?;
+    assert_eq!(result.row_ids, vec![11]);
+    Ok(())
+}
+
+#[test]
 fn build_options_are_applied_but_not_persisted() -> anyhow::Result<()> {
+    // Four threads require a larger budget than the default 50,000,000 bytes.
     let options: HashMap<String, String> = [
-        ("fulltext.build.writer-threads", "2"),
-        ("fulltext.build.writer-memory-size", "40mb"),
+        ("fulltext.text-field", "body"),
+        ("fulltext.build.writer-threads", "4"),
+        ("fulltext.build.writer-memory-size", "64mb"),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect();
     let config = FullTextIndexConfig::from_options(&options)?;
-    assert_eq!(config.build.writer_threads, 2);
-    assert_eq!(config.build.writer_memory_bytes, 40 << 20);
+    let build = IndexBuildConfig::from_options(&options)?;
+    assert_eq!(
+        config,
+        FullTextIndexConfig::new().with_text_fields(["body"])
+    );
+    assert_eq!(build.writer_threads, 4);
+    assert_eq!(build.writer_memory_bytes, 64 << 20);
 
-    let mut writer = FullTextIndexWriter::new(config)?;
+    let mut writer = FullTextIndexWriter::with_build_config(config.clone(), build)?;
     for row_id in 0..5000 {
         writer.add_document(row_id, format!("shared marker{row_id}"))?;
     }
@@ -1016,34 +1047,33 @@ fn build_options_are_applied_but_not_persisted() -> anyhow::Result<()> {
     writer.write(&mut output)?;
     let bytes = output.into_inner();
 
-    let (header, _) = read_header(&SliceReader::new(bytes.clone()))?;
-    let header_json = serde_json::to_value(&header)?;
-    assert!(header_json["metadata"]["config"].get("build").is_none());
+    let header_len = u32::from_be_bytes(bytes[12..16].try_into()?) as usize;
+    let header: serde_json::Value = serde_json::from_slice(&bytes[16..16 + header_len])?;
+    assert_eq!(header["metadata"]["config"], serde_json::to_value(&config)?);
 
     let reader = FullTextIndexReader::open(SliceReader::new(bytes))?;
-    assert_eq!(reader.metadata().config, FullTextIndexConfig::new());
+    assert_eq!(reader.metadata().config, config);
     assert_eq!(reader.metadata().document_count, 5000);
-    let result = reader.search(match_query("marker4242", "text"), 10)?;
+    let result = reader.search(match_query("marker4242", "body"), 10)?;
     assert_eq!(result.row_ids, vec![4242]);
     Ok(())
 }
 
 #[test]
-fn invalid_build_options_are_rejected() {
-    let options = |key: &str, value: &str| -> HashMap<String, String> {
-        [(key.to_string(), value.to_string())].into_iter().collect()
-    };
-    let err = FullTextIndexConfig::from_options(&options("build.writer-threads", "0")).unwrap_err();
-    assert!(err.to_string().contains("build.writer-threads"), "{err}");
-    let err =
-        FullTextIndexConfig::from_options(&options("build.writer-memory-size", "1mb")).unwrap_err();
-    assert!(
-        err.to_string().contains("build.writer-memory-size"),
-        "{err}"
-    );
+fn writer_validates_build_settings_separately_from_index_config() -> anyhow::Result<()> {
+    let options = HashMap::from([("build.writer-threads".to_string(), "0".to_string())]);
+    let config = FullTextIndexConfig::from_options(&options)?;
+    assert_eq!(config, FullTextIndexConfig::new());
+    assert!(IndexBuildConfig::from_options(&options).is_err());
 
-    // A config assembled in code is validated by the writer too, instead of panicking in Tantivy.
-    let mut config = FullTextIndexConfig::new();
-    config.build.writer_threads = 0;
-    assert!(FullTextIndexWriter::new(config).is_err());
+    // Reject invalid programmatic settings before Tantivy divides the budget by zero.
+    let build = IndexBuildConfig {
+        writer_threads: 0,
+        ..IndexBuildConfig::default()
+    };
+    assert!(matches!(
+        FullTextIndexWriter::with_build_config(config, build),
+        Err(paimon_ftindex_core::FtIndexError::InvalidOption { key, .. }) if key == "build.writer-threads"
+    ));
+    Ok(())
 }

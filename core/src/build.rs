@@ -155,7 +155,13 @@ mod tests {
 
     #[test]
     fn parses_overrides() {
-        assert_eq!(parse(&[]).unwrap(), IndexBuildConfig::default());
+        assert_eq!(
+            parse(&[]).unwrap(),
+            IndexBuildConfig {
+                writer_threads: 1,
+                writer_memory_bytes: 50_000_000,
+            }
+        );
         assert_eq!(
             parse(&[
                 ("fulltext.build.writer_threads", " 4 "),

@@ -18,6 +18,7 @@
 use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JObjectArray, JString, JValue};
 use jni::sys::{jint, jlong, jobject, jstring};
 use jni::{JNIEnv, JavaVM};
+use paimon_ftindex_core::build::IndexBuildConfig;
 use paimon_ftindex_core::io::{ReadRequest, SeekRead, SeekWrite};
 use paimon_ftindex_core::{FullTextIndexConfig, FullTextIndexReader, FullTextIndexWriter};
 use std::collections::HashMap;
@@ -316,7 +317,9 @@ fn create_writer(
 ) -> Result<jlong, String> {
     let options = options_from_arrays(env, keys, values)?;
     let config = FullTextIndexConfig::from_options(&options).map_err(|e| e.to_string())?;
-    let writer = FullTextIndexWriter::new(config).map_err(|e| e.to_string())?;
+    let build = IndexBuildConfig::from_options(&options).map_err(|e| e.to_string())?;
+    let writer =
+        FullTextIndexWriter::with_build_config(config, build).map_err(|e| e.to_string())?;
     Ok(Box::into_raw(Box::new(WriterHandle { inner: writer })) as jlong)
 }
 

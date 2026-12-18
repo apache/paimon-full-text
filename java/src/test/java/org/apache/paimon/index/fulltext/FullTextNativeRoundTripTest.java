@@ -179,6 +179,19 @@ public class FullTextNativeRoundTripTest {
     }
 
     @Test
+    public void testWriterValidatesBuildMemoryPerThread() {
+        assumeTrue(nativeLibraryAvailable());
+        Map<String, String> options = new LinkedHashMap<>();
+        options.put("fulltext.build.writer-threads", "2");
+        options.put("fulltext.build.writer-memory-size", "20mb");
+        try (FullTextIndexWriter ignored = FullTextIndexWriter.create(options)) {
+            fail("20 MiB is insufficient for two writer threads");
+        } catch (RuntimeException expected) {
+            assertTrue(expected.getMessage().contains("build.writer-memory-size"));
+        }
+    }
+
+    @Test
     public void testCallbackBuffersAreReleasedDuringNativeCall() throws Exception {
         assumeTrue(
                 "PAIMON_FTINDEX_JNI_LIB_PATH must point to the built JNI library "
