@@ -17,7 +17,7 @@
 # limitations under the License.
 #
 
-"""Validate ASF license headers on tracked text files."""
+"""Validate ASF license headers in Git checkouts and source releases."""
 
 from __future__ import annotations
 
@@ -60,15 +60,15 @@ def is_generated_legal_file(file_name: str) -> bool:
     return False
 
 
-def repo_root() -> Path:
-    return Path(
-        subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
+def source_files(root: Path) -> list[str]:
+    # A source archive may be unpacked inside an unrelated Git checkout.
+    if (root / ".git").exists():
+        output = subprocess.check_output(["git", "-C", str(root), "ls-files"], text=True)
+        return output.splitlines()
+
+    return sorted(
+        path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()
     )
-
-
-def tracked_files(root: Path) -> list[str]:
-    output = subprocess.check_output(["git", "-C", str(root), "ls-files"], text=True)
-    return output.splitlines()
 
 
 def is_text_file(path: Path) -> bool:
@@ -81,10 +81,10 @@ def has_asf_header(path: Path) -> bool:
 
 
 def main() -> int:
-    root = repo_root()
+    root = Path(__file__).resolve().parent.parent
     missing = []
 
-    for file_name in tracked_files(root):
+    for file_name in source_files(root):
         if file_name in EXEMPT_FILES or is_generated_legal_file(file_name):
             continue
 
@@ -101,7 +101,7 @@ def main() -> int:
             print(f"  {file_name}", file=sys.stderr)
         return 1
 
-    print("All tracked text files have ASF license headers or are explicitly exempt.")
+    print("All source text files have ASF license headers or are explicitly exempt.")
     return 0
 
 

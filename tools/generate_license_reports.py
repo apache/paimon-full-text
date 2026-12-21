@@ -142,11 +142,7 @@ LICENSE_PLACEHOLDERS = (
 
 
 def repository_root() -> Path:
-    return Path(
-        subprocess.check_output(
-            ["git", "rev-parse", "--show-toplevel"], text=True
-        ).strip()
-    )
+    return Path(__file__).resolve().parent.parent
 
 
 def report_specs() -> list[Report]:
