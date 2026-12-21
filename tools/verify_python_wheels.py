@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import argparse
 import email
-import subprocess
 import sys
 from pathlib import Path
 from zipfile import ZipFile
@@ -53,11 +52,7 @@ LICENSE_PLACEHOLDERS = (
 
 
 def repository_root() -> Path:
-    return Path(
-        subprocess.check_output(
-            ["git", "rev-parse", "--show-toplevel"], text=True
-        ).strip()
-    )
+    return Path(__file__).resolve().parent.parent
 
 
 def target_from_wheel_name(name: str) -> str:

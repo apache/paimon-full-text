@@ -57,6 +57,9 @@ jobs:
       - name: Check ASF license headers
         run: python3 tools/check_license_headers.py
 
+      - name: Test license checks in source archives and Git checkouts
+        run: python3 -m unittest discover -s tools/tests
+
       - name: Install cargo-deny
         uses: taiki-e/install-action@v2
         with:

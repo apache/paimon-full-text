@@ -21,6 +21,12 @@
 
 This directory contains helper scripts used by release managers and committers.
 
+## ASF license headers
+
+Run `python3 tools/check_license_headers.py` before building an unpacked source
+release. The checker scans the files in the archive, even when it is unpacked
+inside another Git repository. In a Git checkout it checks only tracked files.
+
 ## Artifact-specific licensing
 
 The native Java and Python packages use generated, target-specific third-party
